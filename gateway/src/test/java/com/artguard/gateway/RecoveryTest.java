@@ -33,6 +33,7 @@ import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.ConsumerGroupState;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.errors.GroupIdNotFoundException;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -317,6 +318,38 @@ class RecoveryTest {
         assertThat(counts("parallel")).containsExactly(24);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM frame_receipts WHERE topic='parallel'", Integer.class))
                 .isEqualTo(24);
+    }
+
+    @Test
+    void v1UpgradePreservesIncidentsButOnlyProtectsReplaysAfterMigration() {
+        // Isolate a real V1 installation from the application's already migrated schema.
+        var dataSource = jdbc.getDataSource();
+        Flyway.configure().dataSource(dataSource).schemas("upgrade_test").target("1").load().migrate();
+        jdbc.update("""
+                INSERT INTO upgrade_test.incidents
+                    (camera_id, camera_name, label, max_confidence, detection_count,
+                     first_frame_id, last_frame_id, opened_at, updated_at)
+                VALUES ('legacy', 'Room', 'person', 0.8, 2, 6, 7, to_timestamp(?), to_timestamp(?))
+                """, T / 1000, T / 1000);
+        String history = "SELECT * FROM upgrade_test.incidents";
+        var original = jdbc.queryForList(history);
+
+        Flyway.configure().dataSource(dataSource).schemas("upgrade_test").load().migrate();
+        assertThat(jdbc.queryForList(history)).isEqualTo(original);
+        String receipts = "SELECT count(*) FROM upgrade_test.frame_receipts";
+        assertThat(jdbc.queryForObject(receipts, Integer.class)).isZero();
+
+        // V1 has no link from frame 7 to a Kafka offset. First replay counts
+        // again. A second replay of the same offset is now protected.
+        for (int i = 0; i < 2; i++) {
+            tx.executeWithoutResult(status -> {
+                jdbc.execute("SET LOCAL search_path TO upgrade_test");
+                process("legacy", 7, T);
+            });
+            assertThat(jdbc.queryForObject(receipts, Integer.class)).isEqualTo(1);
+            assertThat(jdbc.queryForList("SELECT detection_count FROM upgrade_test.incidents", Integer.class))
+                    .containsExactly(3);
+        }
     }
 
     @Test

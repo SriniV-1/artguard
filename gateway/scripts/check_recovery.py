@@ -17,7 +17,7 @@ def check(directory):
     traces = {}
     total = 0
     for suite in suites:
-        if not suite.get("name", "").endswith((".RecoveryTest", ".ListenerTest")):
+        if not suite.get("name", "").endswith((".RecoveryTest", ".ListenerTest", ".BroadcastThrottleTest")):
             continue
         for case in suite.iter("testcase"):
             if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
@@ -36,7 +36,7 @@ def check(directory):
                     traces[topic] = line
             for match in SUMMARY.finditer(output.text or ""):
                 found[match[1]] = match[0]
-    if total < 10 or set(found) != EXPECTED or len(traces) != 2:
+    if total < 12 or set(found) != EXPECTED or len(traces) != 2:
         raise ValueError(f"Incomplete gateway suite: {total} cases, summaries {sorted(found)}")
     print(f"Gateway reliability tests passed: {total}")
     found.update(traces)

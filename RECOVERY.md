@@ -69,13 +69,40 @@ WHERE camera_id IN ('before-commit', 'after-commit', 'jvm-before-commit', 'jvm-a
 GROUP BY camera_id;
 ```
 
+## Upgrading a V1 database
+
+V2 adds an empty receipt table and an incident lookup index. Existing rows
+keep their original timestamps and counts. V1 recorded aggregate counts
+and endpoint frame numbers, which cannot reconstruct source IDs or Kafka
+offsets. **Replaying an already applied V1 record can count it again or open
+another incident.** The upgrade test starts with two observations. Replaying
+the old record twice after migration gives counts of three, then three.
+Only the first delivery under V2 creates a receipt.
+
+1. Check actual topic retention before the maintenance window. The demo
+   config requests 60 seconds. Allow enough time for draining, migration,
+   index creation and recovery. Pause capture and simulation publishers.
+2. Drain V1 workers and verify outstanding inference and database writes
+   have finished. V1 could commit offsets early, so zero lag alone cannot
+   prove completion. Stop all V1 workers, back up the database and record
+   the consumer group, topic, committed next offsets and log end offsets
+   for every partition. Reconcile any uncertain deliveries before resuming.
+3. Apply Flyway V2 with writers stopped. Check existing incidents against
+   the backup and confirm the receipt table starts empty. Resume only V2
+   workers using the same group and verified offsets, then resume publishing.
+   Avoid group resets or mixed V1/V2 writers. A missing or expired group
+   offset can trigger replay from the earliest retained record.
+4. Keep receipts through every supported replay window, including archived
+   inputs. V2 has no automatic receipt deletion. Restore receipts and
+   incidents together and reconcile Kafka offsets before resuming a restore.
+   Isolate historical reprocessing in a separate database until reconciled.
+
 ## Operational limits
 
 - Each camera capture or simulated Kafka event gets a UUID. Preserve the
   `sourceId` header on republish. Legacy records fall back to topic, partition
   and offset, which only identifies replays within the original topic lifetime.
-  Retain receipts for at least the entire replay horizon. Existing pre-migration
-  incidents have no historical receipts.
+  Recreating the topic under the same name can reuse those legacy keys.
 - With record acknowledgments and auto-commit disabled, both listeners finish
   processing synchronously. Spring Kafka retries ordinary exceptions twice at
   250 ms intervals. Its fatal exceptions may go directly to recovery. Recovery
@@ -90,4 +117,7 @@ GROUP BY camera_id;
   outside all such windows open a separate incident. Windows do not merge.
 - Inference can repeat. PostgreSQL receipt and incident writes are atomic.
   WebSocket delivery happens after commit and can be lost during a restart.
+  Each worker suppresses repeat corroborations for 1.5 seconds, evicting
+  expired entries on the next alert and the oldest entry above 4,096 IDs.
+  Eviction or a worker switch may allow an extra dashboard update.
   The direct simulation dashboard bypasses this pipeline.

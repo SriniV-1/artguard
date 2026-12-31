@@ -6,8 +6,9 @@ import com.artguard.gateway.kafka.SourceId;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -28,7 +29,31 @@ public class IncidentService {
     private final JdbcTemplate jdbc;
     private final ApplicationEventPublisher events;
     private final AlertSocketHandler alerts;
-    private final ConcurrentHashMap<Long, Long> lastBroadcast = new ConcurrentHashMap<>();
+    private final BroadcastThrottle throttle = new BroadcastThrottle(4096, System::nanoTime);
+
+    /** Per-process, best-effort suppression. Never hold this lock during socket I/O. */
+    static final class BroadcastThrottle {
+        private static final long INTERVAL = Duration.ofMillis(1500).toNanos();
+        private final LinkedHashMap<Long, Long> sent = new LinkedHashMap<>();
+        private final int capacity;
+        private final LongSupplier clock;
+
+        BroadcastThrottle(int capacity, LongSupplier clock) {
+            this.capacity = capacity;
+            this.clock = clock;
+        }
+
+        synchronized boolean allow(long incidentId, boolean corroboration) {
+            long now = clock.getAsLong();
+            while (!sent.isEmpty() && now - sent.firstEntry().getValue() >= INTERVAL) {
+                sent.pollFirstEntry();
+            }
+            if (corroboration && sent.containsKey(incidentId)) return false;
+            sent.putLast(incidentId, now);
+            if (sent.size() > capacity) sent.pollFirstEntry();
+            return true;
+        }
+    }
 
     public IncidentService(IncidentRepository repo, JdbcTemplate jdbc, ApplicationEventPublisher events,
                            AlertSocketHandler alerts) {
@@ -81,11 +106,7 @@ public class IncidentService {
     /** Dashboard delivery is best effort and must never precede a commit. */
     @TransactionalEventListener
     public void broadcast(Alert alert) {
-        long now = System.currentTimeMillis();
-        if ("CORROBORATED".equals(alert.status()) && now - lastBroadcast.getOrDefault(alert.incidentId(), 0L) < 1500) {
-            return;
-        }
-        lastBroadcast.put(alert.incidentId(), now);
+        if (!throttle.allow(alert.incidentId(), "CORROBORATED".equals(alert.status()))) return;
         try {
             alerts.broadcast(alert);
         } catch (RuntimeException ex) {
