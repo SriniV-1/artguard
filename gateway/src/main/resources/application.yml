@@ -2,8 +2,6 @@ spring:
   application:
     name: artguard-gateway
 
-  # Java 21 virtual threads for Spring MVC + @Async work. The frame fan-out to
-  # the inference service runs one virtual thread per in-flight frame.
   threads:
     virtual:
       enabled: true
@@ -37,8 +35,9 @@ spring:
       group-id: artguard-inference
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.apache.kafka.common.serialization.ByteArrayDeserializer
-      auto-offset-reset: latest
-      max-poll-records: 16
+      enable-auto-commit: false
+      auto-offset-reset: earliest
+      max-poll-records: 1
       properties:
         max.partition.fetch.bytes: 10485760
     listener:
