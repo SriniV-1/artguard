@@ -8,12 +8,9 @@ import org.springframework.scheduling.annotation.EnableAsync;
 /**
  * ArtGuard gateway — a distributed surveillance backend.
  *
- * <p>Pipeline: concurrent RTSP camera streams are ingested with backpressure and
- * their frames published to Kafka; a consumer fans each frame out to a
- * Python/YOLOv8 inference service over gRPC using one Java virtual thread per
- * in-flight frame; alerting detections open incidents persisted in PostgreSQL
- * and cached in Redis, and alerts are streamed to the React dashboard over a
- * WebSocket.
+ * <p>Kafka workers run inference and persist each frame before returning.
+ * PostgreSQL owns replay protection and incident grouping. The dashboard
+ * receives best-effort alerts after commit.
  */
 @SpringBootApplication
 @EnableAsync

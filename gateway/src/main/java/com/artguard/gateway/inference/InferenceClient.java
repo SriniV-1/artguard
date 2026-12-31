@@ -34,10 +34,7 @@ public class InferenceClient {
         log.info("Inference gRPC client -> {}:{}", cfg.host(), cfg.port());
     }
 
-    /**
-     * Detect objects in one frame. Blocking — intended to be called on a virtual
-     * thread, so blocking here parks the carrier-free virtual thread cheaply.
-     */
+    /** A blocking call bounded by the configured per-frame deadline. */
     public DetectResponse detect(String cameraId, long frameId, long captureTsMs, byte[] jpeg) {
         DetectRequest req = DetectRequest.newBuilder()
                 .setCameraId(cameraId)

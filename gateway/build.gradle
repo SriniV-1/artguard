@@ -21,6 +21,7 @@ repositories {
 }
 
 ext {
+    set('testcontainers.version', '1.21.4')
     grpcVersion     = '1.66.0'
     protobufVersion = '3.25.5'
 }
@@ -56,7 +57,9 @@ dependencies {
 
     // ── Test ──
     testImplementation 'org.springframework.boot:spring-boot-starter-test'
-    testImplementation 'org.springframework.kafka:spring-kafka-test'
+    testImplementation 'org.testcontainers:junit-jupiter'
+    testImplementation 'org.testcontainers:postgresql'
+    testImplementation 'org.testcontainers:kafka'
     testImplementation "io.grpc:grpc-testing:${grpcVersion}"
     testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
 }

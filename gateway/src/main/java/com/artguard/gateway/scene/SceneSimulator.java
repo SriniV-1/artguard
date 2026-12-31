@@ -5,12 +5,15 @@ import com.artguard.gateway.alert.AlertSocketHandler;
 import com.artguard.gateway.alert.Envelope;
 import com.artguard.gateway.config.ArtGuardProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.artguard.gateway.kafka.SourceId;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import org.apache.kafka.clients.producer.ProducerRecord;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
@@ -142,7 +145,11 @@ public class SceneSimulator {
         // Full pipeline: hand off to Kafka; IncidentService owns the broadcast.
         var ev = new TrackEvent(z.id(), z.name(), p.id, behavior, conf, p.x, p.y, System.currentTimeMillis());
         try {
-            kafka.send(props.kafka().framesTopic(), z.id(), mapper.writeValueAsBytes(ev));
+            var record = new ProducerRecord<>(props.kafka().framesTopic(), z.id(), mapper.writeValueAsBytes(ev));
+            SourceId.attach(record, UUID.randomUUID());
+            kafka.send(record).whenComplete((result, error) -> {
+                if (error != null) log.warn("Track publish failed for {}", z.id(), error);
+            });
         } catch (Exception e) {
             log.debug("track publish failed: {}", e.getMessage());
         }

@@ -1,6 +1,7 @@
 package com.artguard.gateway.camera;
 
 import com.artguard.gateway.config.ArtGuardProperties;
+import com.artguard.gateway.kafka.SourceId;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import java.util.ArrayList;
@@ -23,8 +24,8 @@ import org.springframework.stereotype.Service;
  * <p><b>Backpressure:</b> each camera holds a bounded permit set
  * ({@code max-in-flight-per-camera}). A frame acquires a permit before it is
  * sent and releases it on the broker ack; if no permit is available the frame
- * is dropped rather than queued unboundedly. This keeps a slow downstream
- * (inference) from ballooning memory while always serving the freshest frames.
+ * is dropped rather than queued unboundedly. This bounds pending Kafka sends.
+ * Listener concurrency independently bounds inference.
  */
 @Service
 @ConditionalOnProperty(name = "artguard.mode", havingValue = "camera")
@@ -74,14 +75,22 @@ public class CameraIngestService {
             return;
         }
         var record = new ProducerRecord<>(props.kafka().framesTopic(), frame.cameraId(), frame.jpeg());
+        SourceId.attach(record, frame.sourceId());
         record.headers().add(new RecordHeader("frameId", Long.toString(frame.frameId()).getBytes()));
         record.headers().add(new RecordHeader("captureTs", Long.toString(frame.captureTsMs()).getBytes()));
         record.headers().add(new RecordHeader("cameraName", camName(frame.cameraId()).getBytes()));
 
-        kafka.send(record).whenComplete((res, ex) -> {
+        try {
+            kafka.send(record).whenComplete((res, ex) -> {
+                permit.release();
+                if (ex == null) published.get(frame.cameraId()).incrementAndGet();
+                else dropped.get(frame.cameraId()).incrementAndGet();
+            });
+        } catch (RuntimeException e) {
             permit.release();
-            if (ex == null) published.get(frame.cameraId()).incrementAndGet();
-        });
+            dropped.get(frame.cameraId()).incrementAndGet();
+            log.warn("Frame publish failed for {}", frame.sourceId(), e);
+        }
     }
 
     /** Latest JPEG frame for a camera (for the dashboard snapshot), or null. */

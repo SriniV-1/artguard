@@ -50,21 +50,29 @@ public class Incident {
 
     protected Incident() {}
 
-    public Incident(String cameraId, String cameraName, String label, float confidence, long frameId) {
+    public Incident(String cameraId, String cameraName, String label, float confidence, long frameId, Instant captured) {
         this.cameraId = cameraId;
         this.cameraName = cameraName;
         this.label = label;
         this.maxConfidence = confidence;
+        this.openedAt = captured;
+        this.updatedAt = captured;
         this.firstFrameId = frameId;
         this.lastFrameId = frameId;
     }
 
     /** Fold in a corroborating detection on the same open incident. */
-    public void corroborate(float confidence, long frameId) {
+    public void corroborate(float confidence, long frameId, Instant captured) {
         this.detectionCount++;
-        this.lastFrameId = frameId;
-        if (confidence > this.maxConfidence) this.maxConfidence = confidence;
-        this.updatedAt = Instant.now();
+        if (captured.isBefore(openedAt)) {
+            this.firstFrameId = frameId;
+            this.openedAt = captured;
+        }
+        if (!captured.isBefore(updatedAt)) {
+            this.lastFrameId = frameId;
+            this.updatedAt = captured;
+        }
+        this.maxConfidence = Math.max(maxConfidence, confidence);
     }
 
     public void resolve() {
