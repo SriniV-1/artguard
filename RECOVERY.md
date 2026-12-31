@@ -2,11 +2,38 @@
 
 Run `./gradlew :gateway:test` with JDK 21 and Docker. Testcontainers starts
 PostgreSQL 16 and Kafka 3.8. No Redis, video, inference server or camera is used.
-The PR workflow preserves JUnit XML, including the two run summaries.
+The PR workflow preserves JUnit XML with the restart traces and load summaries.
 
-## What the test measures
+## Two-JVM demo
 
-Each restart case uses two Kafka consumers in one group, two partitions and
+From the repository root, run `python3 gateway/scripts/demo_recovery.py`.
+This reruns just the process-kill cases and prints their evidence. Use JDK 21,
+Gradle 8.10.2 or the repository wrapper, Python 3 and a running Docker daemon.
+
+The parent starts two gateway JVMs with the simulator and camera sources
+disabled. It waits for Kafka to assign one partition to each, then sends a
+single synthetic track on partition 0. A test-only listener wrapper pauses
+the owner after the writes, either inside the PostgreSQL transaction or after
+it commits. The parent checks visibility on a separate connection and verifies
+that the consumer group has not advanced. It then forcibly kills that JVM.
+The other JVM must receive the same source ID at offset 0 after a rebalance,
+complete the normal track listener, and commit offset 1.
+
+| Expected evidence | Before commit | After commit |
+| --- | ---: | ---: |
+| Receipts visible at the pause | 0 | 1 |
+| Committed offset after replay | 1 | 1 |
+| Successful receipts after replay | 1 | 1 |
+| Incidents and observations after replay | 1 each | 1 each |
+
+The trace includes both process IDs and the measured milliseconds from the
+kill request through broker confirmation of the survivor's commit. The Kafka
+session timeout is 10 seconds in these workers. Both JVMs run on the same
+host. The test leaves Kafka and PostgreSQL running throughout the failure.
+
+## Controlled load in one JVM
+
+Each load case uses two Kafka consumers in one group, two partitions and
 one fixed stream on partition 0. The owner processes a generated track and
 closes without committing the Kafka offset. The first case rolls back the
 database transaction after the writes. The second commits it. The surviving
@@ -33,12 +60,12 @@ counts separately to avoid multiplying rows.
 ```sql
 SELECT topic, outcome, count(*), count(DISTINCT source_id)
 FROM frame_receipts
-WHERE topic IN ('before-commit', 'after-commit', 'durable-failure')
+WHERE topic IN ('before-commit', 'after-commit', 'jvm-before-commit', 'jvm-after-commit', 'durable-failure')
 GROUP BY topic, outcome ORDER BY topic, outcome;
 
 SELECT camera_id, count(*) AS incidents, sum(detection_count) AS observations
 FROM incidents
-WHERE camera_id IN ('before-commit', 'after-commit', 'durable-failure')
+WHERE camera_id IN ('before-commit', 'after-commit', 'jvm-before-commit', 'jvm-after-commit', 'durable-failure')
 GROUP BY camera_id;
 ```
 

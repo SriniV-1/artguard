@@ -12,20 +12,29 @@ import com.artguard.gateway.scene.TrackEvent;
 import com.artguard.inference.grpc.DetectResponse;
 import com.artguard.inference.grpc.Detection;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.ConsumerGroupState;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.errors.GroupIdNotFoundException;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -171,6 +180,89 @@ class RecoveryTest {
             if (!records.isEmpty()) return records.iterator().next();
         }
         throw new AssertionError("Timed out waiting for record");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void killWorkerAtCommitBoundary(boolean committed, @TempDir Path dir) throws Exception {
+        String topic = committed ? "jvm-after-commit" : "jvm-before-commit";
+        var partition = new TopicPartition(topic, 0);
+        var id = UUID.nameUUIDFromBytes(topic.getBytes());
+        var event = new TrackEvent(topic, "Room", 7, "Running", .8, .1, .2, T);
+        var record = new ProducerRecord<>(topic, 0, topic, mapper.writeValueAsBytes(event));
+        SourceId.attach(record, id);
+        admin.createOrModifyTopics(TopicBuilder.name(topic).partitions(2).replicas(1).build());
+
+        var workers = new ArrayList<Process>();
+        try (var broker = Admin.create(admin.getConfigurationProperties())) {
+            for (int i = 0; i < 2; i++) workers.add(startWorker(topic, dir, id, committed, i));
+            await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(500)).until(() -> {
+                for (var worker : workers) {
+                    if (!worker.isAlive()) throw new AssertionError("Worker exited " + worker.exitValue());
+                }
+                try {
+                    var group = broker.describeConsumerGroups(List.of(topic)).all().get(10, TimeUnit.SECONDS).get(topic);
+                    return group.state() == ConsumerGroupState.STABLE && group.members().size() == 2
+                            && group.members().stream().allMatch(m -> m.assignment().topicPartitions().size() == 1);
+                } catch (ExecutionException ex) {
+                    if (ex.getCause() instanceof GroupIdNotFoundException) return false;
+                    throw ex;
+                }
+            });
+            producer.send(record).get(10, TimeUnit.SECONDS);
+            await().atMost(Duration.ofSeconds(30)).until(() -> workers.stream()
+                    .anyMatch(w -> Files.exists(dir.resolve("paused-" + w.pid()))));
+            var owner = workers.stream().filter(w -> Files.exists(dir.resolve("paused-" + w.pid())))
+                    .findFirst().orElseThrow();
+            var survivor = workers.stream().filter(w -> w != owner).findFirst().orElseThrow();
+            assertThat(owner.isAlive()).isTrue();
+            int visible = outcomes(id).size();
+            assertThat(visible).isEqualTo(committed ? 1 : 0);
+            assertThat(counts(topic)).hasSize(visible);
+            assertThat(groupOffset(broker, partition)).isZero();
+            Files.createFile(dir.resolve("resume-" + survivor.pid()));
+            long start = System.nanoTime();
+            owner.destroyForcibly();
+            assertThat(owner.waitFor(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(owner.exitValue()).isNotZero();
+
+            await().atMost(Duration.ofSeconds(60)).until(() ->
+                    Files.exists(dir.resolve("replayed-" + survivor.pid())) && groupOffset(broker, partition) == 1);
+            long recoveryMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            assertThat(survivor.isAlive()).isTrue();
+            assertThat(outcomes(id)).containsExactly("PROCESSED");
+            assertThat(counts(topic)).containsExactly(1);
+            System.out.printf("%s owner_pid=%d survivor_pid=%d visible_before_kill=%d source_id=%s "
+                            + "replayed_offset=0 committed_offset=1 receipts=1 observations=1 recovery_ms=%d%n",
+                    topic, owner.pid(), survivor.pid(), visible, id, recoveryMs);
+        } catch (Throwable ex) {
+            for (var log : List.of(dir.resolve("worker-0.log"), dir.resolve("worker-1.log"))) {
+                if (Files.exists(log)) System.err.println(Files.readString(log));
+            }
+            throw ex;
+        } finally {
+            Files.createFile(dir.resolve("stop"));
+            for (var worker : workers) {
+                if (!worker.waitFor(10, TimeUnit.SECONDS)) worker.destroyForcibly().waitFor(10, TimeUnit.SECONDS);
+            }
+        }
+    }
+
+    private Process startWorker(String topic, Path dir, UUID id, boolean committed, int index) throws IOException {
+        var process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-Xmx320m", "-XX:ActiveProcessorCount=2", "-cp", System.getProperty("artguard.worker.classpath"),
+                RecoveryWorker.class.getName(), topic, dir.toString(), id.toString(), Boolean.toString(committed));
+        process.environment().put("SPRING_DATASOURCE_URL", postgres.getJdbcUrl());
+        process.environment().put("SPRING_DATASOURCE_USERNAME", postgres.getUsername());
+        process.environment().put("SPRING_DATASOURCE_PASSWORD", postgres.getPassword());
+        process.environment().put("SPRING_KAFKA_BOOTSTRAPSERVERS", kafka.getBootstrapServers());
+        return process.redirectErrorStream(true).redirectOutput(dir.resolve("worker-" + index + ".log").toFile()).start();
+    }
+
+    private long groupOffset(Admin broker, TopicPartition partition) throws Exception {
+        var position = broker.listConsumerGroupOffsets(partition.topic()).partitionsToOffsetAndMetadata()
+                .get(10, TimeUnit.SECONDS).get(partition);
+        return position == null ? 0L : position.offset();
     }
 
     @Test

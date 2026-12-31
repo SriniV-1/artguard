@@ -91,6 +91,8 @@ sourceSets {
 
 tasks.named('test') {
     useJUnitPlatform()
+    // Gradle's test JVM exposes only its bootstrap jar via java.class.path.
+    doFirst { systemProperty 'artguard.worker.classpath', classpath.asPath }
 }
 
 // Run from the repo root so relative paths (e.g. media/*.mp4) resolve.

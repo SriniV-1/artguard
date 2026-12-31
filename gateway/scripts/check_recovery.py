@@ -14,6 +14,7 @@ SUMMARY = re.compile(
 def check(directory):
     suites = [ElementTree.parse(path).getroot() for path in Path(directory).glob("TEST-*.xml")]
     found = {}
+    traces = {}
     total = 0
     for suite in suites:
         if not suite.get("name", "").endswith((".RecoveryTest", ".ListenerTest")):
@@ -23,11 +24,22 @@ def check(directory):
                 raise ValueError("Incomplete test: " + case.attrib["name"])
             total += 1
         for output in suite.iter("system-out"):
+            for line in (output.text or "").splitlines():
+                if line.startswith(("jvm-before-commit owner_pid=", "jvm-after-commit owner_pid=")):
+                    topic, *fields = line.split()
+                    data = dict(pair.split("=", 1) for pair in fields)
+                    if (data["visible_before_kill"] != str(int(topic == "jvm-after-commit"))
+                            or data["owner_pid"] == data["survivor_pid"]
+                            or data["replayed_offset"] != "0"
+                            or any(data[key] != "1" for key in ("committed_offset", "receipts", "observations"))):
+                        raise ValueError("Invalid process recovery trace for " + topic)
+                    traces[topic] = line
             for match in SUMMARY.finditer(output.text or ""):
                 found[match[1]] = match[0]
-    if total < 8 or set(found) != EXPECTED:
+    if total < 10 or set(found) != EXPECTED or len(traces) != 2:
         raise ValueError(f"Incomplete gateway suite: {total} cases, summaries {sorted(found)}")
     print(f"Gateway reliability tests passed: {total}")
+    found.update(traces)
     for key in sorted(found):
         print(found[key])
 
